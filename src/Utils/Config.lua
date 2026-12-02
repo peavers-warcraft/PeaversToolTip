@@ -69,6 +69,9 @@ local PTT_DEFAULTS = {
     ----------------------------------------------------------------------------
     classColorNames = true,
     showTarget = true,
+    -- Other players' specs cost an inspect request the first time each one is
+    -- hovered; see Spec.lua for how that traffic is kept polite.
+    showSpec = true,
     showItemID = false,
     showSpellID = false,
     showIcon = false,

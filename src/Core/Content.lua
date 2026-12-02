@@ -162,6 +162,10 @@ function Content:OnUnit(tooltip)
         Skin:SetBorderColor(tooltip, color.r, color.g, color.b)
     end
 
+    if PTT.Config.showSpec and PTT.Spec then
+        PTT.Spec:OnUnit(tooltip, unit)
+    end
+
     if PTT.Config.showTarget then
         AddTargetLine(tooltip, unit)
     end

@@ -67,6 +67,7 @@ The zeroes are the point, so they are worth explaining:
 - Tooltips that follow the cursor, or sit at a fixed spot you drag into place
 - A restyled health bar that can sit above or below the tooltip, coloured by class or reaction, with an optional readout
 - Class-coloured names and a line showing what the unit is targeting
+- A player's specialization, looked up once and remembered
 - Optional icon, item ID and spell ID
 - Hide tooltips in combat — for units, or for everything — with Shift as an override
 - Adjustable scale, font size, background colour and opacity
