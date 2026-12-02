@@ -1,41 +1,18 @@
 --------------------------------------------------------------------------------
 -- Spec
 --
--- What a player has specialized in, as one line on their tooltip.
+-- One line on a player's tooltip saying what they specialize in. Retail and
+-- Mists name the spec ("Fire"). Forever has one spec per class, named after the
+-- class, so there the line is the talent points per tree instead ("3/3/33",
+-- left tree to right, as the talent window draws them).
 --
--- That question has two different answers depending on the client:
---
---   * Retail and Mists have specializations. The line is the spec's icon and
---     name - "Fire".
---   * Forever has one specialization per class, named after the class, which
---     says nothing the tooltip does not already say. What a Forever player has
---     chosen is where their talent points went across the three vanilla trees,
---     so the line is that split - "3/3/33", left tree to right tree, in the
---     order the talent window draws them.
---
--- Either way, your own answer the client simply knows. Anybody else's it only
--- learns through an inspect: NotifyInspect asks the server, INSPECT_READY
--- answers some time later, and only then can the answer be read. So the first
--- hover of a stranger sends the request and shows nothing, and the line is
--- appended to the tooltip when the answer lands - while it is still up, if the
--- mouse has not moved on. The answer is remembered by GUID, so every hover after
--- that is a table lookup and the line is there from the start.
---
--- Three rules keep the inspect traffic polite:
---
---   * One request in flight, and at most one a second. The server quietly drops
---     inspects sent faster than it likes, and a dropped request is worse than a
---     late one because it never answers.
---   * Nothing is requested while the inspect window is open. NotifyInspect is a
---     single shared slot: asking about the player under the mouse would swap
---     the window you are reading over to them.
---   * Every INSPECT_READY is read, not only our own. Blizzard's inspect window,
---     and any other addon that inspects the group, answer the same question as a
---     side effect, and taking that answer costs nothing.
---
--- Clients with neither (Classic Era, Anniversary) never get this far: the
--- capability check at Initialize leaves the module switched off, and no inspect
--- is ever sent on them.
+-- Your own the client knows. Anyone else's needs an inspect: the first hover
+-- sends one, the line is appended when INSPECT_READY answers (if the tooltip is
+-- still on them), and the answer is cached by GUID for every hover after.
+-- Inspects are kept polite: one in flight, one a second at most, none while the
+-- inspect window is open (NotifyInspect is one shared slot), and answers to
+-- other addons' inspects are reused. Era and Anniversary have neither, and the
+-- module stays off there.
 --------------------------------------------------------------------------------
 
 local addonName, PTT = ...
@@ -51,43 +28,34 @@ local Safe, SafeBool, Readable = Secret.Safe, Secret.SafeBool, Secret.Readable
 local LABEL = "|cff949494%s|r"
 local ICON = "|T%s:0|t %s"
 
--- A spec rarely changes, but it does change - a raider swaps for a fight. Old
--- answers are still shown, and refreshed with a new request when there is room.
-local STALE_AFTER = 300
--- Long enough that a pending request which was never going to be answered
--- (the player walked out of range) stops blocking the next one.
-local PENDING_TIMEOUT = 3
+local STALE_AFTER = 300     -- seconds before a cached answer is re-requested
+local PENDING_TIMEOUT = 3   -- an unanswered request stops blocking after this
 local REQUEST_GAP = 1
 
 local cache = {}        -- guid -> { text, at }
 local cacheSize = 0
 local pending           -- { guid, unit, at }
 local lastRequest = -REQUEST_GAP
--- Which player's line a tooltip already carries, since it was last cleared, so
--- a late answer never appends a second copy.
-local shown = setmetatable({}, { __mode = "k" })
--- Which player each tooltip is describing, set on hover and dropped on clear.
--- Asking the tooltip later does not work: on a world unit, GetUnit answers nil
--- or a secret within a fraction of a second while the same player is still up.
+local shown = setmetatable({}, { __mode = "k" })      -- tooltip -> line record
+-- Tooltip -> the player it describes, from the hover. Asking GetUnit later fails:
+-- a world unit's tooltip stops naming its unit while the player is still up.
 local describing = setmetatable({}, { __mode = "k" })
 
 local function Now()
     return Safe(_G.GetTime) or 0
 end
 
--- Diagnostics. Spec.trace is nil unless something has asked to watch, so in
--- normal play each of these is one table read.
-local function Trace(...)
-    local sink = Spec.trace
-    if sink then pcall(sink, ...) end
+local function ReadGUID(unit)
+    local guid = Readable(Safe(UnitGUID, unit))
+    if type(guid) ~= "string" then return nil end
+    return guid
 end
 
 --------------------------------------------------------------------------------
 -- Specializations (retail, Mists)
 --------------------------------------------------------------------------------
 
--- GetInspectSpecialization moved into C_SpecializationInfo in 12.1; the global
--- is still there on every client the TOC declares, so either will do.
+-- Moved into C_SpecializationInfo in 12.1; the global remains everywhere.
 local function InspectSpecAPI()
     local ns = _G.C_SpecializationInfo
     return (ns and ns.GetInspectSpecialization) or _G.GetInspectSpecialization
@@ -97,13 +65,6 @@ local function SpecText(name, icon)
     name, icon = Readable(name), Readable(icon)
     if type(name) ~= "string" or name == "" then return nil end
     return icon and ICON:format(icon, name) or name
-end
-
-local function SpecForID(specID)
-    specID = Readable(specID)
-    if type(specID) ~= "number" or specID <= 0 then return nil end
-    local _, name, _, icon = Safe(_G.GetSpecializationInfoByID, specID)
-    return SpecText(name, icon)
 end
 
 local SpecMode = { label = "Spec" }
@@ -117,42 +78,28 @@ end
 
 function SpecMode.Inspected(unit)
     if not unit then return nil end
-    return SpecForID(Safe(InspectSpecAPI(), unit))
+    local specID = Readable(Safe(InspectSpecAPI(), unit))
+    if type(specID) ~= "number" or specID <= 0 then return nil end
+    local _, name, _, icon = Safe(_G.GetSpecializationInfoByID, specID)
+    return SpecText(name, icon)
 end
 
 --------------------------------------------------------------------------------
 -- Talent split (Forever)
 --
--- Forever keeps vanilla's three trees, but stores them the modern way: one
--- C_Traits tree per class, holding every talent of all three. Nothing in it is
--- labelled with the tree a talent belongs to, and its position on screen is not
--- reliable either - Priest carries a hidden second Holy Specialization far off
--- the bottom of the tree.
---
--- What does identify a tree is its node group. Every talent is in several
--- groups (one per tier gate it sits behind), and exactly one of those groups
--- holds the whole of its tree and nothing else. So the trees are found as the
--- largest groups that do not overlap: take groups biggest first, keep each one
--- that shares no talent with a group already kept. That gives three groups on
--- every class probed, and they are then ordered by where their talents sit, left
--- to right, to match the talent window.
---
--- The split depends only on the class's tree, not on the player, so it is
--- worked out once per tree and reused. Counting a player is then one read per
--- talent.
+-- Forever stores all three vanilla trees in one C_Traits tree per class, with
+-- nothing naming a talent's tree, and position is unreliable (Priest has a
+-- hidden duplicate Holy Specialization far off the tree). Node groups do it:
+-- each talent sits in one group spanning exactly its tree, plus tier-gate
+-- groups nested inside it. So the trees are the largest groups that share no
+-- talent, ordered left to right by position. Worked out once per class.
 --------------------------------------------------------------------------------
 
 local partitions = {}   -- treeID -> { nodes, treeOf, count } or false
 
 local function NodeInfo(configID, nodeID)
     local info = Safe(_G.C_Traits.GetNodeInfo, configID, nodeID)
-    if type(info) ~= "table" then return nil end
-    return info
-end
-
-local function Median(values)
-    table.sort(values)
-    return values[math.floor((#values + 1) / 2)] or 0
+    return type(info) == "table" and info or nil
 end
 
 local function BuildPartition(configID, treeID)
@@ -169,8 +116,7 @@ local function BuildPartition(configID, treeID)
                     members[groupID] = {}
                     groups[#groups + 1] = groupID
                 end
-                local list = members[groupID]
-                list[#list + 1] = nodeID
+                table.insert(members[groupID], nodeID)
             end
         end
     end
@@ -183,80 +129,63 @@ local function BuildPartition(configID, treeID)
 
     -- A group holding most of the class is not a tree, whatever else it is.
     local ceiling = #nodes * 0.6
-    local owner, picked = {}, {}
+    local owned, order = {}, {}
     for _, groupID in ipairs(groups) do
         local list = members[groupID]
-        if #list >= 2 and #list <= ceiling then
-            local free = true
-            for _, nodeID in ipairs(list) do
-                if owner[nodeID] then free = false break end
+        local free = #list >= 2 and #list <= ceiling
+        for _, nodeID in ipairs(list) do
+            if owned[nodeID] then free = false break end
+        end
+        if free then
+            local xs = {}
+            for i, nodeID in ipairs(list) do
+                owned[nodeID] = true
+                xs[i] = posX[nodeID]
             end
-            if free then
-                picked[#picked + 1] = list
-                for _, nodeID in ipairs(list) do owner[nodeID] = list end
-            end
+            table.sort(xs)
+            order[#order + 1] = { list = list, x = xs[math.floor((#xs + 1) / 2)] }
         end
     end
 
-    -- Vanilla has three trees. Two or four still reads sensibly; anything else
-    -- means the groups are not what this assumes, and no line beats a wrong one.
-    Trace("partition", treeID, "nodes", #nodes, "groups", #groups, "trees", #picked)
-    if #picked < 2 or #picked > 4 then return nil end
-
-    local order = {}
-    for _, list in ipairs(picked) do
-        local xs = {}
-        for i, nodeID in ipairs(list) do xs[i] = posX[nodeID] end
-        order[#order + 1] = { list = list, x = Median(xs) }
-    end
+    -- Vanilla has three. Anything far from that means the groups are not what
+    -- this assumes, and no line beats a wrong one.
+    if #order < 2 or #order > 4 then return nil end
     table.sort(order, function(a, b) return a.x < b.x end)
 
     local treeOf = {}
     for index, tree in ipairs(order) do
         for _, nodeID in ipairs(tree.list) do treeOf[nodeID] = index end
     end
-
     return { nodes = nodes, treeOf = treeOf, count = #order }
 end
 
-local function Partition(configID, treeID)
+local function TalentSplit(configID)
+    if not configID then return nil end
+    local config = Safe(_G.C_Traits.GetConfigInfo, configID)
+    local treeID = type(config) == "table" and type(config.treeIDs) == "table"
+        and Readable(config.treeIDs[1])
+    if not treeID then return nil end
+
     local partition = partitions[treeID]
     if partition == nil then
         partition = BuildPartition(configID, treeID) or false
         partitions[treeID] = partition
     end
-    return partition or nil
-end
-
-local function TalentSplit(configID)
-    if not configID then Trace("split: no config id") return nil end
-    local config = Safe(_G.C_Traits.GetConfigInfo, configID)
-    if type(config) ~= "table" or type(config.treeIDs) ~= "table" then
-        Trace("split: no config info", configID)
-        return nil
-    end
-    local treeID = Readable(config.treeIDs[1])
-    if not treeID then Trace("split: no tree", configID) return nil end
-
-    local partition = Partition(configID, treeID)
-    if not partition then Trace("split: no partition", configID, treeID) return nil end
+    if not partition then return nil end
 
     local counts, total = {}, 0
     for index = 1, partition.count do counts[index] = 0 end
     for _, nodeID in ipairs(partition.nodes) do
         local index = partition.treeOf[nodeID]
-        if index then
-            local info = NodeInfo(configID, nodeID)
-            local ranks = info and Readable(info.ranksPurchased)
-            if type(ranks) == "number" and ranks > 0 then
-                counts[index] = counts[index] + ranks
-                total = total + ranks
-            end
+        local info = index and NodeInfo(configID, nodeID)
+        local ranks = info and Readable(info.ranksPurchased)
+        if type(ranks) == "number" and ranks > 0 then
+            counts[index] = counts[index] + ranks
+            total = total + ranks
         end
     end
 
-    -- Below level ten nobody has a point to spend, and "0/0/0" is noise.
-    Trace("split", configID, treeID, table.concat(counts, "/"), "total", total)
+    -- Below level ten there is nothing to spend, and "0/0/0" is noise.
     if total == 0 then return nil end
     return table.concat(counts, "/")
 end
@@ -267,8 +196,7 @@ function TalentMode.Own()
     return TalentSplit(Readable(Safe(_G.C_ClassTalents.GetActiveConfigID)))
 end
 
--- The inspect config is whoever was inspected last, which is exactly the player
--- INSPECT_READY just named, so the unit token is not needed to read it.
+-- The inspect config is whoever INSPECT_READY just named; no unit needed.
 function TalentMode.Inspected()
     local consts = _G.Constants and _G.Constants.TraitConsts
     return TalentSplit(consts and consts.INSPECT_TRAIT_CONFIG_ID)
@@ -278,11 +206,8 @@ end
 -- The line
 --------------------------------------------------------------------------------
 
--- Whether the line this tooltip was last given is still on it. A unit tooltip
--- is rebuilt in place while it is up (health, auras, target changes), and that
--- rebuild does not always pass through OnTooltipCleared, so remembering that a
--- line was added is not enough: the line itself is checked, by reading back the
--- left-hand text at the row it went into.
+-- A unit tooltip is rebuilt in place while it is up, not always through
+-- OnTooltipCleared, so a line counts as present only if its row still reads it.
 local function LineStillThere(tooltip, record)
     if not record.row then return true end
     local name = tooltip.GetName and tooltip:GetName()
@@ -294,7 +219,6 @@ end
 local function AddLine(tooltip, unit, guid, text)
     local record = shown[tooltip]
     if record and record.guid == guid and LineStillThere(tooltip, record) then
-        Trace("line already present", guid)
         return false
     end
 
@@ -306,21 +230,7 @@ local function AddLine(tooltip, unit, guid, text)
     record.guid, record.label = guid, label
     record.row = Readable(Safe(tooltip.NumLines, tooltip))
     shown[tooltip] = record
-    Trace("line added", guid, text, "row", record.row, tooltip.GetName and tooltip:GetName())
     return true
-end
-
--- Drops every answer that is not merely stale but useless. Run every so often
--- rather than on a timer, so a session spent hovering a busy city does not grow
--- the table without bound and an idle one costs nothing.
-local function Prune()
-    local cutoff = Now() - STALE_AFTER * 6
-    for guid, entry in pairs(cache) do
-        if entry.at < cutoff then
-            cache[guid] = nil
-            cacheSize = cacheSize - 1
-        end
-    end
 end
 
 local function Remember(guid, text)
@@ -329,7 +239,16 @@ local function Remember(guid, text)
         entry = {}
         cache[guid] = entry
         cacheSize = cacheSize + 1
-        if cacheSize % 256 == 0 then Prune() end
+        -- Bounded without a timer: every so often, drop long-dead answers.
+        if cacheSize % 256 == 0 then
+            local cutoff = Now() - STALE_AFTER * 6
+            for key, old in pairs(cache) do
+                if old.at < cutoff then
+                    cache[key] = nil
+                    cacheSize = cacheSize - 1
+                end
+            end
+        end
     end
     entry.text, entry.at = text, Now()
 end
@@ -338,32 +257,24 @@ end
 -- Asking
 --------------------------------------------------------------------------------
 
-local function InspectWindowOpen()
-    local frame = _G.InspectFrame
-    return frame and frame.IsShown and frame:IsShown() or false
-end
-
 local function Request(unit, guid)
     local now = Now()
 
     if pending then
-        if pending.guid == guid then Trace("request: already pending", guid) return end
-        if now - pending.at < PENDING_TIMEOUT then Trace("request: other pending", pending.guid) return end
+        if pending.guid == guid or now - pending.at < PENDING_TIMEOUT then return end
         pending = nil
     end
-    if now - lastRequest < REQUEST_GAP then Trace("request: too soon") return end
-    if InspectWindowOpen() then Trace("request: inspect window open") return end
+    if now - lastRequest < REQUEST_GAP then return end
 
-    if not SafeBool(CanInspect, unit) then Trace("request: CanInspect no", unit) return end
-    -- Inspect only reaches about a hundred yards. A request past that is never
-    -- answered and would hold the slot until it timed out.
-    if SafeBool(UnitIsVisible, unit) == false then Trace("request: not visible", unit) return end
-    if SafeBool(UnitIsConnected, unit) == false then Trace("request: offline", unit) return end
+    local window = _G.InspectFrame
+    if window and window.IsShown and window:IsShown() then return end
 
-    if type(NotifyInspect) ~= "function" then Trace("request: no NotifyInspect") return end
-    local ok, err = pcall(NotifyInspect, unit)
-    if not ok then Trace("request: NotifyInspect error", err) return end
-    Trace("request: sent", unit, guid)
+    if not SafeBool(CanInspect, unit) then return end
+    -- Inspect reaches about a hundred yards; past that it never answers.
+    if SafeBool(UnitIsVisible, unit) == false then return end
+    if SafeBool(UnitIsConnected, unit) == false then return end
+
+    if type(NotifyInspect) ~= "function" or not pcall(NotifyInspect, unit) then return end
     pending = { guid = guid, unit = unit, at = now }
     lastRequest = now
 end
@@ -372,16 +283,9 @@ end
 -- Hover
 --------------------------------------------------------------------------------
 
-local function ReadGUID(unit)
-    local guid = Readable(Safe(UnitGUID, unit))
-    if type(guid) ~= "string" then return nil end
-    return guid
-end
-
--- Who a unit tooltip is about. The unit token is the obvious source, but a
--- tooltip opened from a group frame can hand back a restricted token, or none,
--- while the tooltip data still carries a readable GUID. So the GUID decides,
--- and a usable token is rebuilt from it when the tooltip's own is not one.
+-- A group frame's tooltip can hand back a restricted unit token, or none, while
+-- the tooltip data still carries a readable GUID. So the GUID decides, and a
+-- token is rebuilt from it when the tooltip's own is unusable.
 local function Identify(unit, data)
     unit = Readable(unit)
     local guid = unit and ReadGUID(unit)
@@ -397,44 +301,37 @@ local function Identify(unit, data)
     return guid, unit
 end
 
--- Called from Content's unit post-call, after the colours and before the target
--- line, so the two extra lines always sit in the same order.
+-- From Content's unit post-call, between the colours and the target line.
 function Spec:OnUnit(tooltip, unit, data)
     if not self.mode then return end
 
     local guid
     guid, unit = Identify(unit, data)
-    if not guid then Trace("hover: no guid") return end
-    -- Players, and only players, carry this prefix; it needs no unit token.
-    if guid:sub(1, 7) ~= "Player-" then return end
+    -- Players, and only players, carry this prefix.
+    if not guid or guid:sub(1, 7) ~= "Player-" then return end
     describing[tooltip] = { guid = guid, unit = unit }
 
     if guid == ReadGUID("player") then
         local text = self.mode.Own()
-        Trace("hover self", unit, text)
         if text then AddLine(tooltip, unit, guid, text) end
         return
     end
 
     local entry = cache[guid]
-    Trace("hover", unit, guid, entry and entry.text or "not cached")
     if entry then
         AddLine(tooltip, unit, guid, entry.text)
         if Now() - entry.at < STALE_AFTER then return end
     end
 
-    -- Without a token there is nobody to address the request to; the answer
-    -- may still arrive through somebody else's inspect.
-    if not unit then Trace("request: no unit token", guid) return end
-    Request(unit, guid)
+    if unit then Request(unit, guid) end
 end
 
 --------------------------------------------------------------------------------
 -- Answer
 --------------------------------------------------------------------------------
 
--- The unit tokens that can stand for the player an answer is about. Ours first;
--- the others catch answers to somebody else's request.
+-- Tokens that can stand for the answered player, ours first; the rest catch
+-- answers to somebody else's request.
 local CANDIDATES = { "mouseover", "target", "focus" }
 
 local function UnitFor(guid)
@@ -444,30 +341,8 @@ local function UnitFor(guid)
     for _, unit in ipairs(CANDIDATES) do
         if ReadGUID(unit) == guid then return unit end
     end
-    local tooltip = _G.GameTooltip
-    if tooltip then
-        local _, unit = Safe(tooltip.GetUnit, tooltip)
-        if unit and ReadGUID(unit) == guid then return unit end
-    end
-    return nil
-end
-
--- A tooltip that is up and still describing this player gets the line now. Show
--- is what makes the tooltip grow to fit a line added after it was laid out.
-local function Refresh(guid, text)
-    local tooltip = _G.GameTooltip
-    if not tooltip or not Registry.adopted[tooltip] then return end
-    if not tooltip:IsShown() then Trace("refresh: tooltip hidden") return end
-
-    local current = describing[tooltip]
-    if not current or current.guid ~= guid then
-        Trace("refresh: tooltip moved on", current and current.guid)
-        return
-    end
-
-    if AddLine(tooltip, current.unit, guid, text) then
-        tooltip:Show()
-    end
+    local current = _G.GameTooltip and describing[_G.GameTooltip]
+    return current and current.guid == guid and current.unit or nil
 end
 
 function Spec:OnInspectReady(guid)
@@ -475,17 +350,21 @@ function Spec:OnInspectReady(guid)
     if type(guid) ~= "string" then return end
 
     local unit = UnitFor(guid)
-    local ours = pending and pending.guid == guid
-    if ours then pending = nil end
+    if pending and pending.guid == guid then pending = nil end
 
     local text = self.mode.Inspected(unit)
-    Trace("INSPECT_READY", guid, ours and "ours" or "not ours", unit, text)
     if not text then return end
-
     Remember(guid, text)
 
-    if PTT.Config.enabled and PTT.Config.showSpec then
-        Refresh(guid, text)
+    if not (PTT.Config.enabled and PTT.Config.showSpec) then return end
+
+    -- Still up and on this player: add it now. Show makes the tooltip grow to
+    -- fit a line added after it was laid out.
+    local tooltip = _G.GameTooltip
+    if not tooltip or not Registry.adopted[tooltip] or not tooltip:IsShown() then return end
+    local current = describing[tooltip]
+    if current and current.guid == guid and AddLine(tooltip, current.unit, guid, text) then
+        tooltip:Show()
     end
 end
 
@@ -493,19 +372,14 @@ end
 -- Wiring
 --------------------------------------------------------------------------------
 
-local function SpecCount()
-    local ns = _G.C_SpecializationInfo
-    local fn = (ns and ns.GetNumSpecializationsForClassID) or _G.GetNumSpecializationsForClassID
-    local count = Readable(Safe(fn, 1))
-    return type(count) == "number" and count or 0
-end
-
--- Capabilities, not client names. More than one specialization per class means
--- specs are worth naming; otherwise a modern talent tree that can be read for an
--- inspected player means the split is. Era and Anniversary carry some of the
--- spec functions as stubs and none of the trait ones, so they get neither.
+-- Capabilities, not client names: more than one spec per class means name the
+-- spec; otherwise a readable modern talent tree means show the split. Era and
+-- Anniversary carry some spec functions as stubs and no trait ones.
 local function DetectMode()
-    if SpecCount() > 1
+    local ns = _G.C_SpecializationInfo
+    local count = Readable(Safe((ns and ns.GetNumSpecializationsForClassID)
+        or _G.GetNumSpecializationsForClassID, 1))
+    if type(count) == "number" and count > 1
         and type(_G.GetSpecializationInfoByID) == "function"
         and type(InspectSpecAPI()) == "function" then
         return SpecMode
@@ -521,7 +395,6 @@ local function DetectMode()
         and consts and consts.INSPECT_TRAIT_CONFIG_ID ~= nil then
         return TalentMode
     end
-
     return nil
 end
 
@@ -534,7 +407,6 @@ function Spec:Initialize()
     if not self.supported then return end
 
     Registry:OnCleared(function(tooltip)
-        if tooltip == _G.GameTooltip then Trace("cleared") end
         shown[tooltip] = nil
         describing[tooltip] = nil
     end)
