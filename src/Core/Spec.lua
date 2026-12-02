@@ -66,9 +66,20 @@ local lastRequest = -REQUEST_GAP
 -- Which player's line a tooltip already carries, since it was last cleared, so
 -- a late answer never appends a second copy.
 local shown = setmetatable({}, { __mode = "k" })
+-- Which player each tooltip is describing, set on hover and dropped on clear.
+-- Asking the tooltip later does not work: on a world unit, GetUnit answers nil
+-- or a secret within a fraction of a second while the same player is still up.
+local describing = setmetatable({}, { __mode = "k" })
 
 local function Now()
     return Safe(_G.GetTime) or 0
+end
+
+-- Diagnostics. Spec.trace is nil unless something has asked to watch, so in
+-- normal play each of these is one table read.
+local function Trace(...)
+    local sink = Spec.trace
+    if sink then pcall(sink, ...) end
 end
 
 --------------------------------------------------------------------------------
@@ -189,6 +200,7 @@ local function BuildPartition(configID, treeID)
 
     -- Vanilla has three trees. Two or four still reads sensibly; anything else
     -- means the groups are not what this assumes, and no line beats a wrong one.
+    Trace("partition", treeID, "nodes", #nodes, "groups", #groups, "trees", #picked)
     if #picked < 2 or #picked > 4 then return nil end
 
     local order = {}
@@ -217,14 +229,17 @@ local function Partition(configID, treeID)
 end
 
 local function TalentSplit(configID)
-    if not configID then return nil end
+    if not configID then Trace("split: no config id") return nil end
     local config = Safe(_G.C_Traits.GetConfigInfo, configID)
-    if type(config) ~= "table" or type(config.treeIDs) ~= "table" then return nil end
+    if type(config) ~= "table" or type(config.treeIDs) ~= "table" then
+        Trace("split: no config info", configID)
+        return nil
+    end
     local treeID = Readable(config.treeIDs[1])
-    if not treeID then return nil end
+    if not treeID then Trace("split: no tree", configID) return nil end
 
     local partition = Partition(configID, treeID)
-    if not partition then return nil end
+    if not partition then Trace("split: no partition", configID, treeID) return nil end
 
     local counts, total = {}, 0
     for index = 1, partition.count do counts[index] = 0 end
@@ -241,6 +256,7 @@ local function TalentSplit(configID)
     end
 
     -- Below level ten nobody has a point to spend, and "0/0/0" is noise.
+    Trace("split", configID, treeID, table.concat(counts, "/"), "total", total)
     if total == 0 then return nil end
     return table.concat(counts, "/")
 end
@@ -262,13 +278,35 @@ end
 -- The line
 --------------------------------------------------------------------------------
 
-local function AddLine(tooltip, unit, guid, text)
-    if shown[tooltip] == guid then return false end
-    shown[tooltip] = guid
+-- Whether the line this tooltip was last given is still on it. A unit tooltip
+-- is rebuilt in place while it is up (health, auras, target changes), and that
+-- rebuild does not always pass through OnTooltipCleared, so remembering that a
+-- line was added is not enough: the line itself is checked, by reading back the
+-- left-hand text at the row it went into.
+local function LineStillThere(tooltip, record)
+    if not record.row then return true end
+    local name = tooltip.GetName and tooltip:GetName()
+    local left = name and _G[name .. "TextLeft" .. record.row]
+    if not (left and left.GetText) then return true end
+    return Readable(Safe(left.GetText, left)) == record.label
+end
 
+local function AddLine(tooltip, unit, guid, text)
+    local record = shown[tooltip]
+    if record and record.guid == guid and LineStillThere(tooltip, record) then
+        Trace("line already present", guid)
+        return false
+    end
+
+    local label = LABEL:format(Spec.mode.label)
     local color = Secret.GetUnitColor(unit) or { r = 1, g = 1, b = 1 }
-    tooltip:AddDoubleLine(LABEL:format(Spec.mode.label), text, nil, nil, nil,
-        color.r, color.g, color.b)
+    tooltip:AddDoubleLine(label, text, nil, nil, nil, color.r, color.g, color.b)
+
+    record = record or {}
+    record.guid, record.label = guid, label
+    record.row = Readable(Safe(tooltip.NumLines, tooltip))
+    shown[tooltip] = record
+    Trace("line added", guid, text, "row", record.row, tooltip.GetName and tooltip:GetName())
     return true
 end
 
@@ -309,21 +347,23 @@ local function Request(unit, guid)
     local now = Now()
 
     if pending then
-        if pending.guid == guid then return end
-        if now - pending.at < PENDING_TIMEOUT then return end
+        if pending.guid == guid then Trace("request: already pending", guid) return end
+        if now - pending.at < PENDING_TIMEOUT then Trace("request: other pending", pending.guid) return end
         pending = nil
     end
-    if now - lastRequest < REQUEST_GAP then return end
-    if InspectWindowOpen() then return end
+    if now - lastRequest < REQUEST_GAP then Trace("request: too soon") return end
+    if InspectWindowOpen() then Trace("request: inspect window open") return end
 
-    if not SafeBool(CanInspect, unit) then return end
+    if not SafeBool(CanInspect, unit) then Trace("request: CanInspect no", unit) return end
     -- Inspect only reaches about a hundred yards. A request past that is never
     -- answered and would hold the slot until it timed out.
-    if SafeBool(UnitIsVisible, unit) == false then return end
-    if SafeBool(UnitIsConnected, unit) == false then return end
+    if SafeBool(UnitIsVisible, unit) == false then Trace("request: not visible", unit) return end
+    if SafeBool(UnitIsConnected, unit) == false then Trace("request: offline", unit) return end
 
-    if type(NotifyInspect) ~= "function" then return end
-    if not pcall(NotifyInspect, unit) then return end
+    if type(NotifyInspect) ~= "function" then Trace("request: no NotifyInspect") return end
+    local ok, err = pcall(NotifyInspect, unit)
+    if not ok then Trace("request: NotifyInspect error", err) return end
+    Trace("request: sent", unit, guid)
     pending = { guid = guid, unit = unit, at = now }
     lastRequest = now
 end
@@ -338,27 +378,54 @@ local function ReadGUID(unit)
     return guid
 end
 
+-- Who a unit tooltip is about. The unit token is the obvious source, but a
+-- tooltip opened from a group frame can hand back a restricted token, or none,
+-- while the tooltip data still carries a readable GUID. So the GUID decides,
+-- and a usable token is rebuilt from it when the tooltip's own is not one.
+local function Identify(unit, data)
+    unit = Readable(unit)
+    local guid = unit and ReadGUID(unit)
+    if not guid and type(data) == "table" then
+        guid = Readable(data.guid)
+        if type(guid) ~= "string" then guid = nil end
+    end
+    if not guid then return nil end
+
+    if not unit or ReadGUID(unit) ~= guid then
+        unit = Readable(Safe(_G.UnitTokenFromGUID, guid))
+    end
+    return guid, unit
+end
+
 -- Called from Content's unit post-call, after the colours and before the target
 -- line, so the two extra lines always sit in the same order.
-function Spec:OnUnit(tooltip, unit)
+function Spec:OnUnit(tooltip, unit, data)
     if not self.mode then return end
-    if not SafeBool(UnitIsPlayer, unit) then return end
 
-    local guid = ReadGUID(unit)
-    if not guid then return end
+    local guid
+    guid, unit = Identify(unit, data)
+    if not guid then Trace("hover: no guid") return end
+    -- Players, and only players, carry this prefix; it needs no unit token.
+    if guid:sub(1, 7) ~= "Player-" then return end
+    describing[tooltip] = { guid = guid, unit = unit }
 
-    if SafeBool(UnitIsUnit, unit, "player") then
+    if guid == ReadGUID("player") then
         local text = self.mode.Own()
+        Trace("hover self", unit, text)
         if text then AddLine(tooltip, unit, guid, text) end
         return
     end
 
     local entry = cache[guid]
+    Trace("hover", unit, guid, entry and entry.text or "not cached")
     if entry then
         AddLine(tooltip, unit, guid, entry.text)
         if Now() - entry.at < STALE_AFTER then return end
     end
 
+    -- Without a token there is nobody to address the request to; the answer
+    -- may still arrive through somebody else's inspect.
+    if not unit then Trace("request: no unit token", guid) return end
     Request(unit, guid)
 end
 
@@ -390,12 +457,15 @@ end
 local function Refresh(guid, text)
     local tooltip = _G.GameTooltip
     if not tooltip or not Registry.adopted[tooltip] then return end
-    if not tooltip:IsShown() then return end
+    if not tooltip:IsShown() then Trace("refresh: tooltip hidden") return end
 
-    local _, unit = Safe(tooltip.GetUnit, tooltip)
-    if not unit or ReadGUID(unit) ~= guid then return end
+    local current = describing[tooltip]
+    if not current or current.guid ~= guid then
+        Trace("refresh: tooltip moved on", current and current.guid)
+        return
+    end
 
-    if AddLine(tooltip, unit, guid, text) then
+    if AddLine(tooltip, current.unit, guid, text) then
         tooltip:Show()
     end
 end
@@ -405,9 +475,11 @@ function Spec:OnInspectReady(guid)
     if type(guid) ~= "string" then return end
 
     local unit = UnitFor(guid)
-    if pending and pending.guid == guid then pending = nil end
+    local ours = pending and pending.guid == guid
+    if ours then pending = nil end
 
     local text = self.mode.Inspected(unit)
+    Trace("INSPECT_READY", guid, ours and "ours" or "not ours", unit, text)
     if not text then return end
 
     Remember(guid, text)
@@ -461,7 +533,11 @@ function Spec:Initialize()
     self.supported = self.mode ~= nil
     if not self.supported then return end
 
-    Registry:OnCleared(function(tooltip) shown[tooltip] = nil end)
+    Registry:OnCleared(function(tooltip)
+        if tooltip == _G.GameTooltip then Trace("cleared") end
+        shown[tooltip] = nil
+        describing[tooltip] = nil
+    end)
 
     local frame = CreateFrame("Frame")
     frame:RegisterEvent("INSPECT_READY")

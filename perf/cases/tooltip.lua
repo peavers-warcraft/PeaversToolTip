@@ -148,7 +148,7 @@ _G.UnitReaction = function() return 4 end
 _G.UnitHealth = function() return 287431 end
 _G.UnitHealthMax = function() return 500000 end
 _G.UnitHealthPercent = function() return 57.5 end
-_G.UnitGUID = function() return "Player-1-0000BEEF" end
+_G.UnitGUID = function(u) return u == "player" and "Player-1-0000F00D" or "Player-1-0000BEEF" end
 _G.UnitIsVisible = function() return true end
 _G.CanInspect = function() return true end
 _G.NotifyInspect = function() Count("NotifyInspect") end
