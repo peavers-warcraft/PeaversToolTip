@@ -140,12 +140,20 @@ local function AddTargetLine(tooltip, unit)
     end)
 end
 
-function Content:OnUnit(tooltip)
+-- `data` is the post-call's tooltip data, nil on the script route. The spec
+-- line reads the GUID out of it when the tooltip will not name its unit, which
+-- is what a group frame's tooltip does on a client with restricted unit data.
+function Content:OnUnit(tooltip, data)
     if not Registry.adopted[tooltip] then return end
     if not PTT.Config.enabled then return end
 
     local _, unit = Safe(tooltip.GetUnit, tooltip)
-    if not unit then return end
+    if not unit then
+        if PTT.Config.showSpec and PTT.Spec then
+            PTT.Spec:OnUnit(tooltip, nil, data)
+        end
+        return
+    end
 
     if PTT.Anchor:ShouldHide(true) then
         tooltip:Hide()
@@ -163,7 +171,7 @@ function Content:OnUnit(tooltip)
     end
 
     if PTT.Config.showSpec and PTT.Spec then
-        PTT.Spec:OnUnit(tooltip, unit)
+        PTT.Spec:OnUnit(tooltip, unit, data)
     end
 
     if PTT.Config.showTarget then
@@ -406,7 +414,7 @@ function Content:Initialize()
             processor.AddTooltipPostCall(dataType, handler)
         end
 
-        Register(types.Unit, function(tooltip) Content:OnUnit(tooltip) end)
+        Register(types.Unit, function(tooltip, data) Content:OnUnit(tooltip, data) end)
         Register(types.Item, function(tooltip, data) Content:OnItem(tooltip, data) end)
         Register(types.Spell, function(tooltip, data) Content:OnSpell(tooltip, data) end)
         Register(types.UnitAura, function(tooltip, data) Content:OnSpell(tooltip, data) end)
