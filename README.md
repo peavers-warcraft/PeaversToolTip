@@ -29,21 +29,21 @@ simulated second. If any number goes outside `perf/budget.json`, the build fails
 
 | Check | Measured | Budget | |
 |---|---:|---:|:--:|
-| Packaged size | 82.2 KB | 100 KB | pass |
+| Packaged size | 93 KB | 100 KB | pass |
 | Bundled libraries | 0 | 0 | pass |
 | Widget calls per frame | 0 | 0 | pass |
 | Widget calls per second while idle | 0 | 0 | pass |
-| Widget calls per second | 43 | 48 | pass |
+| Widget calls per second | 44 | 48 | pass |
 
 Scenarios driven against the real addon source, outside the game:
 
 | Scenario | Calls/frame | Calls/sec | Notes |
 |---|---:|---:|---|
-| hovering units, 1 tooltip/sec | 0.00 | 43.0 | 43 calls per tooltip: skin re-asserted, border coloured, health bar placed and read |
+| hovering units, 1 tooltip/sec | 0.00 | 44.0 | 44 calls per tooltip: skin re-asserted, border coloured, spec and target lines, health bar placed and read |
 | hovering items, 1 tooltip/sec | 0.00 | 18.0 | 18 calls per tooltip, icon and item ID both on |
 | idle, tooltip on screen | 0.00 | - | 0 OnUpdate handlers installed; the cursor is followed by the client |
 
-<sub>2,241 lines of Lua · 82.2 KB packaged · no bundled libraries</sub>
+<sub>2,539 lines of Lua · 93 KB packaged · no bundled libraries</sub>
 
 <!-- perf:end -->
 
