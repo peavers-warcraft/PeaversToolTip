@@ -87,6 +87,7 @@ PeaversCommons.Events:Init(addonName, function()
     -- late, which makes everything after that point order-independent.
     PTT.Skin:Initialize()
     PTT.Content:Initialize()
+    PTT.Spec:Initialize()
     PTT.Registry:Initialize()
     PTT.Anchor:Initialize()
     PTT.HealthBar:Initialize()

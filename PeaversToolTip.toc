@@ -25,6 +25,7 @@ src\Core\Registry.lua
 src\Core\Skin.lua
 src\Core\Anchor.lua
 src\Core\HealthBar.lua
+src\Core\Spec.lua
 src\Core\Content.lua
 
 src\Utils\ConfigUI.lua

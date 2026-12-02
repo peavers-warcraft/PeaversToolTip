@@ -148,6 +148,14 @@ _G.UnitReaction = function() return 4 end
 _G.UnitHealth = function() return 287431 end
 _G.UnitHealthMax = function() return 500000 end
 _G.UnitHealthPercent = function() return 57.5 end
+_G.UnitGUID = function() return "Player-1-0000BEEF" end
+_G.UnitIsVisible = function() return true end
+_G.CanInspect = function() return true end
+_G.NotifyInspect = function() Count("NotifyInspect") end
+_G.GetTime = _G.GetTime or function() return Stubs.time end
+_G.GetNumSpecializationsForClassID = function() return 3 end
+_G.GetInspectSpecialization = function() return 63 end
+_G.GetSpecializationInfoByID = function() return 63, "Fire", "", 135810, "DAMAGER" end
 
 _G.RAID_CLASS_COLORS = { MAGE = { r = 0.41, g = 0.80, b = 0.94 } }
 _G.FACTION_BAR_COLORS = { [4] = { r = 1, g = 1, b = 0 } }
@@ -229,6 +237,7 @@ PTT.Config = {
     healthBarText = "both",
     classColorNames = true,
     showTarget = true,
+    showSpec = true,
     showItemID = true,
     showSpellID = true,
     showIcon = true,
@@ -245,12 +254,14 @@ Load("Core/Registry.lua")
 Load("Core/Skin.lua")
 Load("Core/Anchor.lua")
 Load("Core/HealthBar.lua")
+Load("Core/Spec.lua")
 Load("Core/Content.lua")
 
 -- Same order as Main.lua: Skin and Content install themselves as Registry
 -- handlers, so both have to be wired before Registry sweeps the static list.
 PTT.Skin:Initialize()
 PTT.Content:Initialize()
+PTT.Spec:Initialize()
 PTT.Registry:Initialize()
 PTT.Anchor:Initialize()
 PTT.HealthBar:Initialize()
@@ -258,6 +269,7 @@ PTT.HealthBar:Initialize()
 assert(PTT.Registry:Count() >= 4, "the static sweep adopted nothing - the case is measuring an inert addon")
 assert(postCalls[_G.Enum.TooltipDataType.Unit], "no unit post-call registered")
 assert(GameTooltip.peaversBox, "GameTooltip was never skinned")
+assert(PTT.Spec.supported, "the spec line is switched off - the case would not measure it")
 
 --------------------------------------------------------------------------------
 -- Driving a hover
@@ -305,6 +317,11 @@ end
 HoverUnit()
 HoverItem()
 
+-- The first hover of a player sends an inspect; answering it here makes the
+-- measured hovers the steady state, where the spec is remembered and costs one
+-- appended line rather than a request.
+RunScript(PTT.Spec.frame, "OnEvent", "INSPECT_READY", "Player-1-0000BEEF")
+
 local HOVERS_PER_SECOND = 1
 
 local unitCost = CostPer(HoverUnit, 300)
@@ -349,7 +366,7 @@ return {
         callsPerSecond = unitCost * HOVERS_PER_SECOND,
         idleCallsPerSecond = 0,
         notes = string.format(
-            "%.0f calls per tooltip: skin re-asserted, border coloured, health bar placed and read",
+            "%.0f calls per tooltip: skin re-asserted, border coloured, spec and target lines, health bar placed and read",
             unitCost),
     },
     {
