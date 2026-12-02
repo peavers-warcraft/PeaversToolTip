@@ -192,12 +192,13 @@ EditMode.ENTRIES = {
         kind = "checkbox", section = "content", default = true,
     },
     {
-        key = "showSpec", label = "Show A Player's Specialization",
+        key = "showSpec", label = "Show A Player's Spec",
         kind = "checkbox", section = "content", default = true,
-        desc = "Another player's spec is looked up the first time you hover them "
-            .. "and remembered after that, so it can arrive a moment after the "
-            .. "tooltip opens.",
-        -- Classic Era and Anniversary have no specializations to show.
+        desc = "Their specialization, or on WoW Forever the talent points spent "
+            .. "in each tree. Another player's is looked up the first time you "
+            .. "hover them and remembered after that, so it can arrive a moment "
+            .. "after the tooltip opens.",
+        -- Classic Era and Anniversary have neither to show.
         hidden = function() return not (PTT.Spec and PTT.Spec.supported) end,
     },
     {
